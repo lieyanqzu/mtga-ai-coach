@@ -1,0 +1,52 @@
+[project]
+name = "mtga-ai-coach"
+version = "0.1.0"
+description = "万智牌白龙助手：MTGA 实时陪练、轮抽与复盘 MCP 服务"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+keywords = ["mtga", "mcp", "magic-the-gathering"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Natural Language :: Chinese (Simplified)",
+]
+dependencies = [
+    "mcp>=2.0.0,<3",
+]
+
+[project.optional-dependencies]
+overlay = ["pyside6-essentials>=6.8,<7", "pillow>=11,<13"]
+
+[project.scripts]
+mtga-coach-mcp = "mtga_coach.mcp_server:main"
+mtga-coach-overlay = "mtga_coach.overlay:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mtga_coach"]
+exclude = ["**/*.log", "**/*.mtga", "**/*.sqlite*", "**/*.json", "**/*.md", "**/.env*"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/mtga_coach/**/*.py",
+    "/src/mtga_coach/assets/**",
+    "/scripts/*.py",
+    "/tests/*.py",
+    "/README.md",
+    "/CONTRIBUTING.md",
+    "/pyproject.toml",
+    "/uv.lock",
+    "/LICENSE",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

@@ -1,0 +1,8 @@
+GPT娘 · 白龙美术素材
+来源：https://github.com/suhong11300/gpt-niang
+上游版本：254cbd0afb267f9b755a0294185a1575909e9821
+Copyright (c) 2026 GPT娘 · 白龙 figure pack contributors
+使用范围：model.json 中的坐标，以及 retarget_prototype 中的 MIT 立绘与表情素材。
+本项目使用独立的 Qt 逐像素透明动画；不包含上游 native/figure.js 控制器。
+许可全文见 LICENSE.txt；其中 native/figure.js 的 AGPL 例外针对上游该文件。
+生成方式：uv run --no-project --with pillow python scripts/build_pet_assets.py --source <上游目录>

@@ -1,0 +1,34 @@
+# Python 构建产物
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# 虚拟环境
+.venv
+
+# 本机环境和工具缓存
+.env
+.env.*
+!.env.example
+.ruff_cache/
+.pytest_cache/
+.coverage*
+htmlcov/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 对局、卡库、玩家存档
+.live_*.md
+*.log
+*.mtga
+*.sqlite*
+.mtga-coach-cache/
+.mtga-coach-*.json
+last_draft.json
+last_draft.json.lock
+.mtga-coach-*.json.lock
