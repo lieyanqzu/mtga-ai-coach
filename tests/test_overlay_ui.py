@@ -433,7 +433,8 @@ class TestOverlayUI(unittest.TestCase):
         self.assertEqual(health["obs_url"], client.base_url + "/obs")
         for action in ("第一条", "最新建议"):
             self.assertTrue(client.push_message(action=action, warning="风险", reason="原因"))
-        self.app._drain_queue()
+        while not self.app._queue.empty():
+            self.app._drain_queue()
         self.app._show_prev_history()
         self.app.set_collapsed(True)
         self.app.set_pet_scale(0.75)
@@ -452,6 +453,10 @@ class TestOverlayUI(unittest.TestCase):
         self.assertTrue(state["thinking"])
         self.assertNotIn("内部状态", str(state))
         self.app.enqueue_user_message("私人问题")
+        # 模拟提问和回复落在不同刷新批次，检查中间帧也不会公开旁聊。
+        self.app._drain_queue()
+        self.assertEqual(client._request("GET", "/obs/state"), state)
+        self.assertEqual(client._request("GET", "/obs/state?chat=1")["question"], "私人问题")
         self.assertTrue(client.push_message(action="私人回复", badge="CHAT"))
         self.app._drain_queue()
         for _ in range(3):
