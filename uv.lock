@@ -351,6 +351,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
+    { name = "pydantic" },
 ]
 
 [package.optional-dependencies]
@@ -363,6 +364,7 @@ overlay = [
 requires-dist = [
     { name = "mcp", specifier = ">=2.0.0,<3" },
     { name = "pillow", marker = "extra == 'overlay'", specifier = ">=11,<13" },
+    { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pyside6-essentials", marker = "extra == 'overlay'", specifier = ">=6.8,<7" },
 ]
 provides-extras = ["overlay"]

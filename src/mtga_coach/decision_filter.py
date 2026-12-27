@@ -121,8 +121,8 @@ class DecisionClassifier:
         self._last_kept_action_ctx = None
 
     def _sync_match(self, match: MatchState) -> None:
-        if match.session_key != self._last_match_id:
-            self._last_match_id = match.session_key
+        if match.game_key != self._last_match_id:
+            self._last_match_id = match.game_key
             self.reset()
 
     def classify(
@@ -152,6 +152,8 @@ class DecisionClassifier:
         if mtype != "GREMessageType_ActionsAvailableReq":
             self._clear_actions()
 
+        if mtype == "GREMessageType_SubmitDeckReq":
+            return FilterResult(True, "CRITICAL", "局间换备")
         # 1. 法术力支付：常规施放付费 (AllowCancel_Abort) 为纯微操作噪音；
         #    可选触发付费 (AllowCancel_Continue，如“是否支付{1}发动触发异能”) 为真实策略决策，必须放行！
         if mtype == "GREMessageType_PayCostsReq":
@@ -484,8 +486,8 @@ class PrethinkDetector:
         self._last_prethink_bf_signature = None
 
     def _sync_match(self, match: MatchState) -> None:
-        if match.session_key != self._last_match_id:
-            self._last_match_id = match.session_key
+        if match.game_key != self._last_match_id:
+            self._last_match_id = match.game_key
             self.reset()
 
     def mark_oracles_shown(self, grp_ids: list[int] | set[int]) -> None:

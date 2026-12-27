@@ -412,7 +412,7 @@ class CoachWindow(QWidget):
         self._dialogue_content = content
         self._message = message
         self._thinking = False
-        self.speaker.setText("白龙")
+        self.speaker.setText("白龙 · 局间换备" if badge == "SIDEBOARD" else "白龙")
         for label, text in (
             (self.action, content[0]),
             (self.warning, "留意：" + content[1]),

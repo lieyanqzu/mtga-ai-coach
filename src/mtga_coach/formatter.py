@@ -837,6 +837,59 @@ class StateFormatter:
 
         return lines, explained_kws
 
+    def format_playbook(self, match: MatchState, *, compact: bool = False) -> list[str]:
+        """按注册主牌重新匹配最新笔记，重复套牌只展示开局要点。"""
+
+        def excerpt(text: str) -> str:
+            """短版只取完整句，避免截断费用或条件。"""
+            if not compact or len(text) <= 200:
+                return text
+            first = text.splitlines()[0]
+            if len(first) <= 200:
+                return first
+            end = first.rfind("。", 0, 200)
+            return (
+                first[: end + 1] if end >= 0 else "内容较长，调用 get_my_deck_brief 查看完整笔记。"
+            )
+
+        matched_pb = self.playbook_store.find_matching(
+            match.registered_deck or match.initial_deck,
+            self.card_db,
+            event_id=match.event_id,
+            commanders=match.commanders,
+        )
+        if matched_pb is not None:
+            pb, sim = matched_pb
+            lines = []
+            lines.append(f"### 已保存套牌战术指南 (Playbook: {pb.name}, 匹配度 {sim:.0%})")
+            if pb.spell_counts:
+                lines.append("- 已按牌张数量和地牌结构匹配。仅采用当前牌表支持的路线。")
+            else:
+                lines.append("- 旧笔记仅按非地牌名匹配，请复核赛制、数量、地牌和关键组件。")
+            absent = set(pb.core_card_names) - {
+                card.name_en
+                for gid in match.initial_deck
+                if (card := self.card_db.get_card(gid)) and not card.is_land
+            }
+            if absent:
+                lines.append(
+                    "- 笔记中本局未确认的牌：" + "、".join(sorted(absent)) + "。不要按这些牌规划。"
+                )
+            if pb.key_combos and not absent:
+                lines.append(f"- **核心 Combo**: {excerpt(pb.key_combos)}")
+            if pb.mulligan_guide:
+                lines.append(f"- **调度原则**: {excerpt(pb.mulligan_guide)}")
+            if pb.strategy_notes:
+                lines.append(f"- **战术要点**: {excerpt(pb.strategy_notes)}")
+
+            if match.best_of_three and pb.matchups:
+                lines.append("- 对阵笔记可用：" + "、".join(item.matchup for item in pb.matchups))
+                for item in pb.matchups:
+                    if match.matchup and item.matchup == match.matchup and item.notes:
+                        lines.append(f"- 对阵参考（推测为{item.matchup}）：{excerpt(item.notes)}")
+            return lines
+        return []
+
     def format_deck_brief(
         self,
         match: MatchState,
@@ -963,30 +1016,9 @@ class StateFormatter:
             for ins in auto_insights:
                 lines.append(f"- {ins}")
 
-        # 自动匹配持久化 Playbook（基于非地主牌相似度，微调单卡仍自动复用）
-        matched_pb = self.playbook_store.find_matching(
-            match.initial_deck, self.card_db, event_id=match.event_id, commanders=match.commanders
-        )
-        if matched_pb is not None:
-            pb, sim = matched_pb
-            lines.append("")
-            lines.append(f"### 已保存套牌战术指南 (Playbook: {pb.name}, 匹配度 {sim:.0%})")
-            if pb.spell_counts:
-                lines.append("- 已按牌张数量和地牌结构匹配。仅采用当前牌表支持的路线。")
-            else:
-                lines.append("- 旧笔记仅按非地牌名匹配，请复核赛制、数量、地牌和关键组件。")
-            absent = set(pb.core_card_names) - {card.name_en for _, _, card in nonlands}
-            if absent:
-                lines.append(
-                    "- 笔记中本局未确认的牌：" + "、".join(sorted(absent)) + "。不要按这些牌规划。"
-                )
-            if pb.key_combos and not absent:
-                lines.append(f"- **核心 Combo**: {pb.key_combos}")
-            if pb.mulligan_guide:
-                lines.append(f"- **调度原则**: {pb.mulligan_guide}")
-            if pb.strategy_notes:
-                lines.append(f"- **战术要点**: {pb.strategy_notes}")
-
+        strategy = self.format_playbook(match)
+        if strategy:
+            lines.extend(["", *strategy])
         elif nonlands and not unknowns and not self.infer_limited_expansion(match)[0]:
             lines.append("- 未匹配到战术笔记。先处理当前决策，空闲时可按本局牌表生成 Playbook。")
 
@@ -1352,7 +1384,7 @@ class SnapshotDeltaTracker:
             (match.get_zone_by_type("ZoneType_Hand", opp_seat) or {}).get("objectInstanceIds", [])
         )
         return {
-            "match_id": match.session_key,
+            "match_id": match.game_key,
             "gs_id": match.game_state_id,
             "turn": int(match.turn_info.get("turnNumber", 0)),
             "my_hp": match.players.get(my_seat, {}).get("lifeTotal"),

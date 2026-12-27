@@ -62,9 +62,37 @@ class _EventParser:
 
     def __init__(self) -> None:
         self.awaiting_cancel_id = False
+        self.deck_lines: list[str] = []
 
     def parse(self, line: str) -> dict[str, Any] | None:
-        """只提取取消请求的状态号，不保留客户端请求中的其他内容。"""
+        """仅提取取消状态号与本机提交牌表，分行时跨轮询保存请求体。"""
+        if re.fullmatch(r'\s*"type"\s*:\s*"ClientMessageType_SubmitDeckResp"\s*,\s*', line):
+            self.deck_lines = ["{", line]
+            return None
+        if self.deck_lines:
+            if (
+                len(self.deck_lines) > 2048
+                or len(line) > 65536
+                or line.lstrip().startswith(("[Unity", "{"))
+            ):
+                self.deck_lines.clear()
+            else:
+                self.deck_lines.append(line)
+                if not line.strip().startswith("}"):
+                    return None
+                try:
+                    request = json.loads("".join(self.deck_lines).rstrip().rstrip(","))
+                except ValueError:
+                    return None
+                self.deck_lines.clear()
+                return self._deck_event(request)
+        if '"ClientMessageType_SubmitDeckResp"' in line and '"submitDeckResp"' in line:
+            try:
+                obj = json.loads(line[line.index("{") : line.rindex("}") + 1])
+            except ValueError:
+                return None
+            if isinstance(obj, dict) and (event := self._deck_event(obj.get("payload", obj))):
+                return event
         if self.awaiting_cancel_id:
             self.awaiting_cancel_id = False
             match = re.fullmatch(r'\s*"gameStateId"\s*:\s*(\d+)\s*,?\s*', line)
@@ -87,6 +115,30 @@ class _EventParser:
                 ):
                     return {"cancelActionStateId": request["gameStateId"]}
         return _try_parse_json_line(line)
+
+    @staticmethod
+    def _deck_event(request: Any) -> dict[str, Any] | None:
+        """剥离无关字段，只返回提交响应中的牌张及关联标识。"""
+        if (
+            not isinstance(request, dict)
+            or request.get("type") != "ClientMessageType_SubmitDeckResp"
+        ):
+            return None
+        response = request.get("submitDeckResp")
+        deck = response.get("deck") if isinstance(response, dict) else None
+        if not isinstance(deck, dict) or not deck.get("deckCards"):
+            return None
+        cards = {key: deck.get(key, []) for key in ("deckCards", "sideboardCards")}
+        if any(
+            not isinstance(ids, list) or any(type(i) is not int or i <= 0 for i in ids)
+            for ids in cards.values()
+        ):
+            return None
+        return {
+            "submittedDeck": cards,
+            "respId": request.get("respId"),
+            "gameStateId": request.get("gameStateId"),
+        }
 
 
 def iter_log_events(log_path: Path) -> Iterator[LogEvent]:

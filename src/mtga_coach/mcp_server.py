@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from mtga_coach import APP_NAME, __version__
+from mtga_coach import APP_NAME, __version__, bo3
 from mtga_coach.card_db import CardDatabase
 from mtga_coach.config import MtgaPaths, discover_mtga_paths
 from mtga_coach.decision_filter import DecisionClassifier, PrethinkDetector
@@ -21,7 +21,7 @@ from mtga_coach.instructions import COACH_INSTRUCTIONS, DRAFT_GUIDANCE, MATCH_GU
 from mtga_coach.live_combat import analyze_declare_attackers, analyze_declare_blockers
 from mtga_coach.log_parser import IncrementalLogTailer, iter_log_events
 from mtga_coach.overlay import OverlayClient, resolve_badge_style
-from mtga_coach.playbook import PlaybookStore
+from mtga_coach.playbook import BoardPlan, Matchup, PlaybookStore, Quantity
 from mtga_coach.seventeen_lands import (
     SeventeenLandsClient,
     build_set_primer,
@@ -81,6 +81,7 @@ class CoachRuntime:
         self.filtered_noise_count: int = 0
         # 跨局记忆：避免重复下发相同套牌简报，并确保每局终局 0ms 必播报一次且仅一次
         self.last_sent_deck_fingerprint: DeckFingerprint | None = None
+        self._deck_oracles: tuple[list[int], list[str]] = ([], [])
         self.last_reported_completed_match_id: str = ""
         self.session_completed_matches: int = 0
         self.loaded_primer_expansions: set[tuple[str, str]] = set()
@@ -190,9 +191,28 @@ class CoachRuntime:
                 self.last_reported_completed_match_id = ""
                 self.last_delivered_draft_pick = ("", 0)
                 self.last_reported_draft_completion = ("", 0)
+            previous = self.store.current_match
+            count = len(previous.swaps)
             for ev in events:
                 self.store.ingest_event(ev.payload)
                 self.draft_store.ingest_event(ev.payload)
+            m = self.store.current_match
+            if (
+                m is previous
+                and len(m.swaps) > count
+                and m.room_state == "Playing"
+                and self.overlay.is_running()
+            ):
+                swap = m.swaps[max(m.swaps)]
+                self.overlay.push_message(
+                    action=bo3.swap_text(swap, self.card_db),
+                    reason=f"主牌 {m.initial_deck.total()} · 备牌 {m.sideboard.total()}"
+                    if swap.verified
+                    else "请核对实际提交",
+                    badge="SIDEBOARD",
+                    meta=m.series_label,
+                )
+                self._overlay_thinking_active = False
             return len(events)
 
     def build_deck_brief(self) -> str:
@@ -207,6 +227,7 @@ class CoachRuntime:
             self.prethink.mark_keywords_shown(explained_kws)
             self.prethink.deck_brief_shown = True
             self.last_sent_deck_fingerprint = self._current_deck_fingerprint()
+            self._deck_oracles = (included_grps, explained_kws)
         return brief
 
     def build_snapshot_with_oracles(
@@ -220,6 +241,15 @@ class CoachRuntime:
         m = self.store.current_match
         self.prethink.sync_match_context(m)
 
+        if m.sideboard_request is not None or m.game_number < max(m.swaps, default=1):
+            return bo3.brief(m, self.card_db, self.playbook_store)
+        prefix = ""
+        if m.best_of_three:
+            prefix = m.series_label + "\n"
+            if m.game_number > 1 and not self.prethink.deck_brief_shown:
+                prefix += bo3.intel(m, self.card_db) + "\n"
+                if m.game_number in m.swaps:
+                    prefix += bo3.swap_text(m.swaps[m.game_number], self.card_db) + "\n"
         deck_prefix = ""
         if (
             auto_attach_deck_brief
@@ -229,15 +259,20 @@ class CoachRuntime:
         ):
             cur_fp = self._current_deck_fingerprint()
             if cur_fp is not None and cur_fp == self.last_sent_deck_fingerprint:
-                _, included_grps, explained_kws = self.formatter.format_deck_brief(
-                    m, seen_keywords=self.prethink.seen_keywords
-                )
+                # 仅复用规则展示记录，战术笔记可能在两局之间被更新。
+                included_grps, explained_kws = self._deck_oracles
                 self.prethink.mark_oracles_shown(included_grps)
                 self.prethink.mark_keywords_shown(explained_kws)
                 self.prethink.deck_brief_shown = True
+                strategy = self.formatter.format_playbook(m, compact=True)
                 deck_prefix = (
-                    f"_（对局 #{m.match_index} 沿用上一局相同 {sum(m.initial_deck.values())} 张套牌，"
-                    "本次省略重复简报，请结合本局手牌和对手重新评估；如需重看可调 get_my_deck_brief）_\n\n"
+                    "\n".join(
+                        [
+                            f"_（沿用上一局相同 {sum(m.initial_deck.values())} 张套牌，省略重复牌文；完整简报可调 get_my_deck_brief）_",
+                            *strategy,
+                        ]
+                    )
+                    + "\n\n"
                 )
             else:
                 deck_prefix = self.build_deck_brief() + "\n\n---\n\n"
@@ -259,7 +294,7 @@ class CoachRuntime:
                     self.prethink.mark_oracles_shown(unseen)
                 if explained_kws:
                     self.prethink.mark_keywords_shown(explained_kws)
-                return delta_txt
+                return prefix + delta_txt
 
         text = self.formatter.format_snapshot(
             m,
@@ -274,7 +309,7 @@ class CoachRuntime:
             self.prethink.mark_oracles_shown(unseen)
         if explained_kws:
             self.prethink.mark_keywords_shown(explained_kws)
-        return deck_prefix + text
+        return prefix + deck_prefix + text
 
     def build_prethink_brief(self, reason: str = "主动预思考下回合路线") -> str:
         """生成对手回合预思考简报，并自动附带未展示过的新威胁规则与新关键字注解。"""
@@ -306,6 +341,8 @@ class CoachRuntime:
         m = self.store.current_match
         if not m.gre_message_count and not m.match_id:
             return "等待对局或轮抓中"
+        if m.sideboard_request is not None:
+            return m.series_label + " · 局间换备"
         my_seat = m.local_seat_id or 1
         opp_seat = m.opponent_seat_id() or (2 if my_seat == 1 else 1)
         my_hp = m.players.get(my_seat, {}).get("lifeTotal", "?")
@@ -314,8 +351,8 @@ class CoachRuntime:
         phase = str(m.turn_info.get("phase", "")).replace("Phase_", "")
         _, lib_cnt = m.get_remaining_deck()
         return (
-            f"T{turn} {phase or '开局'} | 血量 {my_hp}:{opp_hp} | 牌库 {lib_cnt} | {m.room_state}"
-        )
+            m.series_label + " | " if m.best_of_three else ""
+        ) + f"T{turn} {phase or '开局'} | 血量 {my_hp}:{opp_hp} | 牌库 {lib_cnt} | {m.room_state}"
 
     def notify_overlay_thinking(self, hint: str) -> None:
         """当悬浮窗在线时，在 AI 开始推理前异步刷新顶部蓝色思考状态条。"""
@@ -338,6 +375,7 @@ class CoachRuntime:
         self.delta_tracker.reset()
         self.filtered_noise_count = 0
         self.last_sent_deck_fingerprint = None
+        self._deck_oracles = ([], [])
         self.last_reported_completed_match_id = ""
         self.session_completed_matches = 0
         self.last_delivered_draft_pick = ("", 0)
@@ -495,6 +533,7 @@ def start_live_coach(style: str = "fast") -> str:
     return (
         "启动实时陪练。先调用 get_coach_status() 核对模式，玩家需要时用 toggle_overlay(enabled=True)。\n"
         "用 wait_for_my_decision(timeout_sec=25) 等待。悬浮窗已开启时用 push_and_wait(..., decision_token=快照原令牌, timeout_sec=25) 推送并继续监听。"
+        "局间换备单独用 validate_sideboard_plan(..., decision_token=换备令牌, publish=True)，然后直接 wait_for_my_decision。"
         "优先处理旁聊和立刻决策。结束一局后简短总结，自动等待下一局直到玩家叫停。\n"
         f"用完整牌名，不输出内部编号。{detail}\n{MATCH_GUIDANCE}"
     )
@@ -536,6 +575,7 @@ def review_match_replay(match_index: int = 0) -> str:
     return (
         f"请作为万智牌职业教练，对我本机最新日志中的{target}进行逐关键回合复盘：\n"
         "1. 先调用 `load_replay_log()` 列出日志中的所有对局，再用 `load_replay_log(match_index=目标局号)` 定位，调用 `get_my_deck_brief()` 核实当局牌表和赢法。\n"
+        "若为 BO3，先调用 `get_match_review()` 查看整场和实际换备，再按 game_number 分局复盘。\n"
         "2. 调用 `get_match_history(last_n_turns=20)` 浏览战报；若返回更早记录的游标，沿用同一 start_turn/end_turn，传入 before_event 分页，按实际局长补查。依据当时可见信息复盘调度、去除目标、攻防和节奏转折。\n"
         "3. 对每个关键决策点，调用 `load_replay_log(match_index=..., stop_at_decision=...)` + `get_game_state()` 还原当时精确盘面，指出当时更好的打法与背后原理。\n"
         "4. 复盘完成后调用 `switch_to_live_mode()` 切回实时模式。"
@@ -583,6 +623,11 @@ def get_coach_status() -> str:
         f"- 中文扩展库: {rt.paths.extras_card_db} (表: {rt.card_db._zh_loc_table})",
         f"- 当前日志: {rt.replay_log_path if rt.replay_mode else rt.paths.active_log_path}",
         f"- 已处理事件总数: {rt.store.total_events_processed} | 已过滤噪音决策: {rt.filtered_noise_count}",
+        *(
+            [m.series_label + (" · 换备" if m.sideboard_request is not None else "")]
+            if m.best_of_three
+            else []
+        ),
         f"- 当前对局: #{m.match_index} ({m.event_id or '无'}) | 状态: {m.room_state} | GS#{m.game_state_id} | 我方Seat: {m.local_seat_id}",
         f"- 己方全套牌 Oracle 是否已加载: {'是' if rt.prethink.deck_brief_shown else '否'} (套牌张数: {sum(m.initial_deck.values())})",
         f"- 是否有待决策请求: {'是 (' + m.pending_decision.msg_type + ', #' + str(m.pending_decision.seq) + ')' if m.pending_decision else '否'}",
@@ -886,6 +931,7 @@ def save_deck_playbook(
     mulligan_guide: str = "",
     key_combos: str = "",
     overwrite: bool = False,
+    matchups: list[Matchup] | None = None,
 ) -> str:
     """将当前对局套牌的战术总结保存为持久化 Playbook（按主牌张数、地牌结构、已识别赛制及指挥官匹配）。
 
@@ -894,21 +940,24 @@ def save_deck_playbook(
         strategy_notes: 核心战术与常见对阵要点。
         mulligan_guide: 可选，起手调度原则。
         key_combos: 可选，套牌核心 Combo 与结算顺序。
+        matchups: BO3 对阵列表。先后手进出以注册牌表为基准，条件调整为增量。省略保留，传列表整体替换。
         overwrite: 仅在玩家明确要求更新同名笔记时传 True，须提供完整新内容。
     """
     rt = get_runtime()
     rt.sync_live()
     m = rt.store.current_match
-    if not m.initial_deck:
+    deck = m.registered_deck or m.initial_deck
+    if not deck:
         return "当前未检测到套牌数据（请先进入对局或使用 load_replay_log 加载含该套牌的日志）。"
     if not name.strip() or not strategy_notes.strip():
         return "请提供非空的套牌名称和战术说明。"
-    if any(not rt.card_db.get_card(gid) for gid in m.initial_deck):
+    if any(not rt.card_db.get_card(gid) for gid in deck):
         return "主牌中有未识别的牌，未保存战术笔记。"
     try:
         pb = rt.playbook_store.save_playbook(
             name=name,
-            deck=m.initial_deck,
+            deck=deck,
+            matchups=matchups,
             card_db=rt.card_db,
             strategy_notes=strategy_notes,
             mulligan_guide=mulligan_guide,
@@ -939,6 +988,7 @@ def list_deck_playbooks() -> str:
         lines.append(
             f"- **{pb.name}** (核心非地牌 {len(pb.core_card_names)} 种 | 更新于 {pb.updated_at})"
         )
+        lines.extend(bo3.matchup_text(entry) for entry in pb.matchups)
         if pb.mulligan_guide:
             lines.append(f"  - 调度: {pb.mulligan_guide}")
         if pb.key_combos:
@@ -946,6 +996,102 @@ def list_deck_playbooks() -> str:
         if pb.strategy_notes:
             lines.append(f"  - 策略: {pb.strategy_notes}")
     return "\n".join(lines)
+
+
+@mcp.tool()
+def get_sideboard_brief() -> str:
+    """读取 BO3 比分、换备令牌、对手情报、主备牌库存及适用的先后手策略。"""
+    rt = get_runtime()
+    rt.sync_live()
+    m = rt.store.current_match
+    if not m.best_of_three:
+        return "当前未检测到 BO3 比赛。"
+    return bo3.brief(m, rt.card_db, rt.playbook_store)
+
+
+@mcp.tool()
+def validate_sideboard_plan(
+    sideboard_in: dict[str, Quantity],
+    sideboard_out: dict[str, Quantity],
+    decision_token: str = "",
+    publish: bool = False,
+    reason: str = "",
+) -> str:
+    """核验本轮换入和换出，键为完整牌名或编号字符串，值为正整数。默认仅试算。
+
+    publish=True 需提供当前换备令牌，将方案登记用于提交后核对，并尝试推送悬浮窗。
+    reason 可填写先后手与战术提醒。不会代替玩家提交。
+    """
+    rt = get_runtime()
+    with rt._lock:
+        rt.sync_live()
+        m = rt.store.current_match
+        if not m.best_of_three:
+            return "当前未检测到 BO3 比赛。"
+        if publish and rt.replay_mode:
+            return "[REPLAY_MODE] 离线回放仅支持试算。"
+        cur = m.pending_decision
+        if (publish or decision_token) and (
+            not cur
+            or m.sideboard_request is None
+            or cur.msg_type != "GREMessageType_SubmitDeckReq"
+            or _parse_decision_token(decision_token) != (m.token_index, cur.seq)
+        ):
+            return "[STALE_DECISION] 换备令牌缺失或已过期，未发布。"
+        try:
+            main, action, detail = bo3.validate(
+                m, BoardPlan(sideboard_in=sideboard_in, sideboard_out=sideboard_out), rt.card_db
+            )
+        except ValueError as exc:
+            return f"换备不通过，{exc}"
+        status = "库存和张数核验通过"
+        if publish:
+            if "未识别牌" in action or _check_overlay_shorthand_warning(action, "", reason):
+                return "请使用已识别的完整牌名，去除内部编号后再发布。"
+            m.suggested = main
+            sent = rt.overlay.push_message(
+                action=action,
+                reason=detail + (" · " + reason if reason else ""),
+                badge="SIDEBOARD",
+                meta=m.series_label,
+            )
+            rt._overlay_thinking_active = False
+            rt.last_delivered_decision = (m.session_key, cur.seq)
+            status += "，已登记" + ("并推送" if sent else "，悬浮窗未开启")
+        return f"{status} · {m.series_label}\n{action}\n{detail}"
+
+
+@mcp.tool()
+def set_matchup_hypothesis(matchup: str, predictions: list[str], decision_token: str) -> str:
+    """按当前令牌更新本场推测体系与未证实威胁，不修改已公开事实。空值清除推测。"""
+    rt = get_runtime()
+    with rt._lock:
+        rt.sync_live()
+        m = rt.store.current_match
+        if (
+            not m.best_of_three
+            or not m.pending_decision
+            or _parse_decision_token(decision_token) != (m.token_index, m.pending_decision.seq)
+        ):
+            return "当前没有匹配的 BO3 决策，未修改。"
+        m.matchup = matchup.strip()
+        m.predictions = list(dict.fromkeys(p.strip() for p in predictions if p.strip()))
+        return bo3.brief(m, rt.card_db, rt.playbook_store)
+
+
+@mcp.tool()
+def get_match_review(match_index: int | None = None) -> str:
+    """按本地场次编号复盘整场比分、分局战报、调度、对手情报和实际换备。默认当前场。"""
+    rt = get_runtime()
+    rt.sync_live()
+    m = rt.store.current_match
+    if match_index is not None and match_index != m.match_index:
+        m = next(
+            (old for old in rt.store.completed_matches if old.match_index == match_index), None
+        )
+    if not m or not m.best_of_three:
+        return "未找到对应的 BO3 比赛。"
+    return bo3.report(m, rt.card_db)
 
 
 @mcp.tool()
@@ -1202,6 +1348,8 @@ def _wait_for_next_event(
             rt.last_reported_completed_match_id = cur_match_key
             rt.session_completed_matches += 1
             outcome = m.match_result_text or "对局已结束"
+            if m.best_of_three:
+                outcome += f" · {m.score}"
             if rt.overlay.is_running():
                 rt.overlay.push_message(
                     action=f"🏁 对局结束：{outcome}",
@@ -1217,6 +1365,7 @@ def _wait_for_next_event(
             )
             return (
                 f"# 🏁 对局已结束！结果：**{outcome}** (对局 #{m.match_index}, 第 {m.turn_info.get('turnNumber', 0)} 回合)\n"
+                + ("\n" + bo3.report(m, rt.card_db) + "\n" if m.best_of_three else "")
                 + session_tip
                 + (f"\n### 终局最后操作记录\n{tail_hist}\n\n" if tail_hist else "\n")
                 + rt.build_snapshot_with_oracles(
@@ -1257,7 +1406,11 @@ def _wait_for_next_event(
                     allow_delta=True,
                 )
 
-        if include_prethink:
+        if (
+            include_prethink
+            and m.sideboard_request is None
+            and m.game_info.get("stage") != "GameStage_GameOver"
+        ):
             pre = rt.prethink.check(m)
             if pre is not None:
                 rt.notify_overlay_thinking("⚡ 正在预思考下回合路线...")
@@ -1727,6 +1880,9 @@ def get_deck_odds(query: str = "", draws: int = 1) -> str:
     """查询己方剩余牌库分布、地/咒语比例、抽到特定卡牌的超几何概率，以及对手已曝光牌表。"""
     rt = get_runtime()
     rt.sync_live()
+    m = rt.store.current_match
+    if m.sideboard_request is not None or m.game_number < max(m.swaps, default=1):
+        return "局间换备中，下一局开始后再计算抽牌概率。"
     return rt.formatter.format_deck_odds(
         rt.store.current_match,
         query=query.strip() or None,
@@ -1741,19 +1897,25 @@ def get_match_history(
     end_turn: int | None = None,
     before_event: int | None = None,
     limit: int = 80,
+    game_number: int | None = None,
 ) -> str:
     """获取当前对局的关键战报，返回实际覆盖范围和更早记录的分页游标。
 
     参数：last_n_turns 为默认回合跨度；start_turn、end_turn 可指定包含端点的范围。
     before_event 返回该事件序号之前的记录；分页时沿用相同回合范围，游标仅适用于当前对局。
+    game_number 指定本场 BO3 的小局，默认当前局。
     limit 为每页条数，限制在 1～200。非法回合范围或游标返回中文说明，不改变运行状态。
     """
     rt = get_runtime()
     rt.sync_live()
     m = rt.store.current_match
-    if not m.history:
+    number = m.game_number if game_number is None else game_number
+    game = m.games.get(number) or (m.record() if number == m.game_number else None)
+    if not game:
+        return "未找到指定小局。"
+    if not game.history:
         return "当前对局尚无战报历史。"
-    cur_turn = int(m.turn_info.get("turnNumber", 0))
+    cur_turn = game.turn
     min_turn = start_turn if start_turn is not None else max(0, cur_turn - max(1, last_n_turns) + 1)
     max_turn = end_turn if end_turn is not None else cur_turn
     if min_turn < 0 or max_turn < min_turn:
@@ -1761,7 +1923,7 @@ def get_match_history(
     if before_event is not None and before_event <= 0:
         return "战报分页游标须大于 0。"
     limit = max(1, min(limit, 200))
-    indexed = [(h.seq or index, h) for index, h in enumerate(m.history, 1)]
+    indexed = [(h.seq or index, h) for index, h in enumerate(game.history, 1)]
     filtered = [
         (seq, h)
         for seq, h in indexed
@@ -1769,6 +1931,8 @@ def get_match_history(
     ]
     page = filtered[-limit:]
     lines = [f"## 对局 #{m.match_index} 战报 | 请求回合 T{min_turn}～T{max_turn}"]
+    if m.best_of_three:
+        lines[0] += f" · G{number}"
     if indexed[0][0] > 1:
         lines.append("- 本场战报仅保留最近 500 条，更早内容可通过离线回放定位。")
     if not page:

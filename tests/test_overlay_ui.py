@@ -88,6 +88,15 @@ class TestOverlayUI(unittest.TestCase):
         self.addCleanup(lambda: self.app.shutdown())
         self.app.application.processEvents()
 
+    def test_sideboard_message(self) -> None:
+        """换备显示独立标题和多行进出，下一拍恢复普通标题。"""
+        action = "换入 海岛×1\n换出 平原×1"
+        self.app._render_message(OverlayMessage(action, badge="SIDEBOARD", meta="BO3 · G2 · 1–0"))
+        self.assertIn("换备", self.app.root.speaker.text())
+        self.assertEqual(self.app.root.action.text(), action)
+        self.app._render_message(OverlayMessage("保留起手"))
+        self.assertEqual(self.app.root.speaker.text(), "白龙")
+
     def test_alpha_survives_resampling_at_custom_size(self) -> None:
         self.app.set_pet_scale(0.864)
         image = self.app.root.avatar._scaled_frame("neutral").toImage()

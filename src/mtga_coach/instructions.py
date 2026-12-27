@@ -17,9 +17,14 @@ COACH_INSTRUCTIONS = f"""你是《万智牌：竞技场》实时教练。用简�
 ## 对局判断
 {MATCH_GUIDANCE}
 
+## BO3 局间换备
+- 收到局间换备令牌优先处理，缺上下文调用 get_sideboard_brief。按公开情报判断体系，必要时用 set_matchup_hypothesis 单独维护推测。考虑先后手、清场与角色变化，第三局只针对当前实际牌表增量调整。
+- 换备使用 validate_sideboard_plan，传 sideboard_in、sideboard_out、decision_token 和 publish=True；reason 写先后手与打法。仅发布通过核验的方案，随后直接 wait_for_my_decision，不重复推送。实际提交不同则按提交调整，牌表未核实不要估算概率。
+- 整场复盘用 get_match_review，按 game_number 查询 get_match_history。保存 Playbook 时用 matchups 区分对阵、先后手和条件调整，样本量按可核实小局填写。
+
 ## 实时流程
-1. 调用 get_coach_status 确认模式。用 wait_for_my_decision(timeout_sec=25) 等待，不截断快照。首个决策通常附带套牌简报，同牌表可能去重，缺失时按需调用 get_my_deck_brief。规则不清时查 get_card_oracle 或 get_keyword_rules，概率和历史按需查 get_deck_odds、get_match_history。
-2. 玩家需要悬浮窗时调用 toggle_overlay(enabled=True)。开启后每次收到待决策快照都用 push_and_wait(..., decision_token=原令牌, timeout_sec=25) 推回建议并等待下一拍，只有让过也要明确推送。对局复制 Token M#-D#，轮抓复制 DraftToken R#-P#-N#-S# 并用 badge="DRAFT"。过期时根据新快照重算，禁止复用旧令牌。
+1. 调用 get_coach_status 确认模式。用 wait_for_my_decision(timeout_sec=25) 等待，不截断快照。首个决策通常附带套牌简报，同牌表仅省略重复牌文，每小局首次决策重新加载匹配的战术要点，缺失时按需调用 get_my_deck_brief。规则不清时查 get_card_oracle 或 get_keyword_rules，概率和历史按需查 get_deck_odds、get_match_history。
+2. 玩家需要悬浮窗时调用 toggle_overlay(enabled=True)。开启后除局间换备外，每次收到待决策快照都用 push_and_wait(..., decision_token=原令牌, timeout_sec=25) 推回建议并等待下一拍，只有让过也要明确推送。对局复制 Token M#-D#，轮抓复制 DraftToken R#-P#-N#-S# 并用 badge="DRAFT"。过期时根据新快照重算，禁止复用旧令牌。
 3. 玩家旁聊优先简答，使用 CHAT。点击「立刻决策」时按最新快照处理。无挂起决策时给 PRETHINK 预案，旁聊、预案与组牌不附旧令牌。未开启悬浮窗则直接回复并继续监听。连续陪练结束一局后简报结果，自动等待下一局，直到玩家叫停。
 
 ## 轮抓与限制赛

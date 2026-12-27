@@ -9,7 +9,9 @@ from typing import Any
 from mtga_coach.card_db import CardDatabase
 
 # 需要玩家做出交互决策的 GRE 消息类型集合
+SIDEBOARD_REQ = "GREMessageType_SubmitDeckReq"
 DECISION_MESSAGE_TYPES = {
+    SIDEBOARD_REQ,
     "GREMessageType_ActionsAvailableReq",
     "GREMessageType_DeclareAttackersReq",
     "GREMessageType_DeclareBlockersReq",
@@ -91,6 +93,7 @@ class PendingDecision:
     turn_number: int
     phase: str
     step: str
+    game_number: int = 1
 
 
 @dataclass
@@ -117,6 +120,30 @@ class MatchSummary:
 
 
 @dataclass
+class GameRecord:
+    """小局独立战报和公开信息，保留当局生效牌表。"""
+
+    number: int
+    main: Counter[int]
+    side: Counter[int]
+    revealed: Counter[int]
+    history: list[HistoryEntry]
+    turn: int
+    started: int | None
+    mulligans: int
+
+
+@dataclass
+class Swap:
+    """确认后的实际换备，目标局号作为索引。"""
+
+    added: Counter[int]
+    removed: Counter[int]
+    matched: bool | None
+    verified: bool = True
+
+
+@dataclass
 class MatchState:
     """单场 MTGA 对局的完整内存状态。"""
 
@@ -132,6 +159,70 @@ class MatchState:
     initial_deck: Counter[int] = field(default_factory=Counter)
     sideboard: Counter[int] = field(default_factory=Counter)
     commanders: list[int] = field(default_factory=list)
+
+    registered_deck: Counter[int] = field(default_factory=Counter)
+    registered_sideboard: Counter[int] = field(default_factory=Counter)
+    game_number: int = 1
+    games: dict[int, GameRecord] = field(default_factory=dict)
+    results: dict[int, str] = field(default_factory=dict)
+    swaps: dict[int, Swap] = field(default_factory=dict)
+    sideboard_request: int | None = None
+    submitted: tuple[Counter[int], Counter[int]] | None = None
+    suggested: Counter[int] | None = None
+    best_of_three: bool = False
+    my_team: int | None = None
+    started: int | None = None
+    mulligans: int = 0
+    peak_revealed: Counter[int] = field(default_factory=Counter)
+    matchup: str = ""
+    predictions: list[str] = field(default_factory=list)
+
+    @property
+    def game_key(self) -> str:
+        """为预思考、去重和增量快照提供小局隔离键。"""
+        return (
+            self.session_key if self.game_number == 1 else f"{self.session_key}/G{self.game_number}"
+        )
+
+    @property
+    def score(self) -> str:
+        """按小局编号去重后计算我方与对手胜场。"""
+        return (
+            f"{list(self.results.values()).count('胜')}–{list(self.results.values()).count('负')}"
+        )
+
+    @property
+    def series_label(self) -> str:
+        """换备时指向目标局，普通对局沿用当前局号。"""
+        target = max(
+            self.game_number + int(self.sideboard_request is not None), max(self.swaps, default=1)
+        )
+        return f"BO3 · G{target} · {self.score}" if self.best_of_three else ""
+
+    def record(self) -> GameRecord:
+        """取得当前小局快照，归档后各容器不再原地修改。"""
+        return GameRecord(
+            self.game_number,
+            self.initial_deck,
+            self.sideboard,
+            self.peak_revealed | self.get_opponent_revealed_cards(),
+            self.history,
+            int(self.turn_info.get("turnNumber", 0)),
+            self.started,
+            self.mulligans,
+        )
+
+    def update_results(self, results: list[dict[str, Any]]) -> None:
+        """按 GRE 的累计小局结果更新比分，忽略整场胜负条目。"""
+        team = self.my_team or self.players.get(self.local_seat_id, {}).get("teamId")
+        rows = [r for r in results if r.get("scope") == "MatchScope_Game"]
+        for i, row in enumerate(rows, 1):
+            winner = row.get("winningTeamId")
+            number = int(row.get("gameNumber") or i)
+            if row.get("result") == "ResultType_Draw":
+                self.results[number] = "平"
+            elif team and winner:
+                self.results[number] = "胜" if int(winner) == int(team) else "负"
 
     # 核心 GRE 盘面状态
     game_state_id: int = 0
@@ -295,13 +386,20 @@ class MatchState:
 
         # 以当前公开区域中对手的非衍生物实卡 + 历史见过的最大同 grpId 数量做稳健估计
         current_counts: Counter[int] = Counter()
+        counted: set[int] = set()
         for z in self.zones.values():
-            if z.get("type") in ("ZoneType_Library",):
+            if z.get("type") in ("ZoneType_Library", "ZoneType_Limbo", "ZoneType_Sideboard"):
                 continue
             for iid in z.get("objectInstanceIds", []):
                 obj = self.game_objects.get(iid)
                 if not obj:
                     continue
+                if (
+                    iid in counted
+                    or obj.get("visibility", "Visibility_Public") != "Visibility_Public"
+                ):
+                    continue
+                counted.add(iid)
                 if obj.get("ownerSeatId") != opp_seat:
                     continue
                 if obj.get("type") != "GameObjectType_Card" or obj.get("isCopy"):
@@ -424,6 +522,29 @@ class MatchStateStore:
                 self.current_match.pending_decision = None
             return
 
+        if "submittedDeck" in payload:
+            m = self.current_match
+            if (
+                m.sideboard_request is not None
+                and payload.get("respId") in (None, m.sideboard_request)
+                and (
+                    payload.get("gameStateId") is None
+                    or not m.pending_decision
+                    or not m.pending_decision.game_state_id
+                    or payload["gameStateId"] == m.pending_decision.game_state_id
+                )
+            ):
+                deck = payload["submittedDeck"]
+                main, side = Counter(deck["deckCards"]), Counter(deck.get("sideboardCards", []))
+                m.submitted = (
+                    (main, side)
+                    if not m.registered_deck
+                    or main + side == m.registered_deck + m.registered_sideboard
+                    else None
+                )
+                if m.pending_decision and m.pending_decision.msg_type == SIDEBOARD_REQ:
+                    m.pending_decision = None
+            return
         if "matchGameRoomStateChangedEvent" in payload:
             self._handle_room_event(payload["matchGameRoomStateChangedEvent"])
 
@@ -469,21 +590,32 @@ class MatchStateStore:
                 self.current_match.player_names.update(names)
             if event_id:
                 self.current_match.event_id = event_id
+            if (
+                "traditional" in event_id.lower()
+                or "bo3" in event_id.lower()
+                or config.get("matchWinCondition") == "MatchWinCondition_Best2of3"
+            ):
+                self.current_match.best_of_three = True
             self.current_match.room_state = "Playing"
         elif state_type == "MatchGameRoomStateType_MatchCompleted":
             self.current_match.room_state = "Completed"
             self.current_match.pending_decision = None
             final_result = room_info.get("finalMatchResult") or {}
             results = final_result.get("resultList") or []
+            self.current_match.update_results(results)
+            self.current_match.sideboard_request = None
+            self.current_match.submitted = self.current_match.suggested = None
             for r in results:
                 if r.get("scope") == "MatchScope_Match":
                     win_team = r.get("winningTeamId")
-                    my_team = None
-                    if self.current_match.local_seat_id is not None:
+                    my_team = self.current_match.my_team
+                    if not my_team and self.current_match.local_seat_id is not None:
                         my_team = self.current_match.players.get(
                             self.current_match.local_seat_id, {}
                         ).get("teamId")
-                    if my_team is not None and win_team is not None:
+                    if r.get("result") == "ResultType_Draw":
+                        outcome = "平局"
+                    elif my_team is not None and win_team is not None:
                         outcome = "我方获胜 🎉" if int(win_team) == int(my_team) else "对手获胜"
                     else:
                         outcome = f"胜方 Team {win_team}"
@@ -541,12 +673,29 @@ class MatchStateStore:
                     m.timers.setdefault(int(tid), {}).update(t)
             return
 
+        if msg_type == "GREMessageType_SubmitDeckConfirmation":
+            if m.sideboard_request is not None and (not seat_ids or m.local_seat_id in seat_ids):
+                self._finish_sideboard()
+            return
         if msg_type in DECISION_MESSAGE_TYPES:
             # 仅记录发给我方座位的决策请求
             if m.local_seat_id is None or not seat_ids or m.local_seat_id in seat_ids:
+                if m.sideboard_request is not None and msg_type != SIDEBOARD_REQ:
+                    return
+                if msg_type == SIDEBOARD_REQ:
+                    request = int(msg.get("msgId", 0))
+                    if m.sideboard_request == request or m.game_number + 1 in m.swaps:
+                        return
+                    m.best_of_three = True
+                    m.sideboard_request = request
+                    m.submitted = m.suggested = None
+                    deck = msg.get("submitDeckReq", {}).get("deck", {})
+                    if deck.get("deckCards") and (not m.initial_deck or not m.registered_deck):
+                        self._handle_connect_resp({"deckMessage": deck})
                 m.decision_seq += 1
                 decision = PendingDecision(
                     seq=m.decision_seq,
+                    game_number=m.game_number,
                     msg_id=int(msg.get("msgId", 0)),
                     game_state_id=int(msg.get("gameStateId", m.game_state_id)),
                     msg_type=msg_type,
@@ -566,12 +715,75 @@ class MatchStateStore:
         sideboard_cards = deck_msg.get("sideboardCards") or []
         commander_cards = deck_msg.get("commanderCards") or []
 
+        m = self.current_match
+        if m.registered_deck and m.initial_deck and (m.game_number > 1 or m.swaps):
+            return
+        if deck_cards and not m.registered_deck:
+            m.registered_deck = Counter(map(int, deck_cards))
+            m.registered_sideboard = Counter(map(int, sideboard_cards))
         if deck_cards:
             self.current_match.initial_deck = Counter(int(c) for c in deck_cards)
         if sideboard_cards:
             self.current_match.sideboard = Counter(int(c) for c in sideboard_cards)
         if commander_cards:
             self.current_match.commanders = [int(c) for c in commander_cards]
+
+    def _finish_sideboard(self, confirmed: bool = True) -> None:
+        """冻结上一局，只有已确认且库存一致的提交才可用于后续概率。"""
+        m = self.current_match
+        m.games[m.game_number] = m.record()
+        if confirmed and m.submitted:
+            main, side = m.submitted
+            matched = main == m.suggested if m.suggested is not None else None
+            swap = Swap(main - m.initial_deck, m.initial_deck - main, matched)
+            m.initial_deck, m.sideboard = main, side
+        else:
+            swap = Swap(Counter(), Counter(), None, False)
+            m.initial_deck, m.sideboard = Counter(), Counter()
+        m.swaps[m.game_number + 1] = swap
+        m.sideboard_request = m.submitted = m.suggested = None
+        if m.pending_decision and m.pending_decision.msg_type == SIDEBOARD_REQ:
+            m.pending_decision = None
+
+    def _next_game(self, number: int) -> None:
+        """保留整场的决策流水号和情报，清空上一小局的可变状态。"""
+        m = self.current_match
+        if m.sideboard_request is not None:
+            self._finish_sideboard(confirmed=False)
+        if m.game_number not in m.games:
+            m.games[m.game_number] = m.record()
+        if number not in m.swaps and m.game_info.get("gameNumber"):
+            # 丢失整段局间消息时不能把上一局的牌表当成本局事实。
+            m.swaps[number] = Swap(Counter(), Counter(), None, False)
+            m.initial_deck, m.sideboard = Counter(), Counter()
+        m.game_number = number
+        m.best_of_three = True
+        self._cancel_state_id = self._pending_cast = None
+        m.game_state_id = m.mulligans = 0
+        m.started = None
+        m.pending_decision = None
+        m.history = []
+        m.history_seq = 0
+        m.peak_revealed = Counter()
+        for data in (
+            m.turn_info,
+            m.players,
+            m.zones,
+            m.game_objects,
+            m.timers,
+            m.persistent_annotations,
+            m.object_counters,
+            m.object_choices,
+            m.instance_archive,
+            m.opponent_seen_instances,
+            m.local_seen_instances,
+        ):
+            data.clear()
+        m.game_info = {
+            k: v
+            for k, v in m.game_info.items()
+            if k in ("deckConstraintInfo", "matchWinCondition", "superFormat")
+        }
 
     def _handle_cast_rollback(self, gsm: dict[str, Any]) -> None:
         """取消施放后若缺失回滚帧且对象编号被复用，先还原施放前区域再合并新差分。"""
@@ -619,6 +831,16 @@ class MatchStateStore:
     def _apply_game_state_message(self, gsm: dict[str, Any]) -> None:
         """执行 GRE GameStateType_Full 与 GameStateType_Diff 状态合并。"""
         m = self.current_match
+        info = gsm.get("gameInfo") or {}
+        number = int(info.get("gameNumber") or m.game_number)
+        if number < m.game_number:
+            return
+        if number > m.game_number:
+            self._next_game(number)
+        if condition := info.get("matchWinCondition"):
+            m.best_of_three = condition == "MatchWinCondition_Best2of3"
+        if info.get("stage") == "GameStage_GameOver" and m.sideboard_request is None:
+            m.pending_decision = None
         self._handle_cast_rollback(gsm)
         gs_type = gsm.get("type", "")
         gs_id = gsm.get("gameStateId")
@@ -654,6 +876,13 @@ class MatchStateStore:
             if seat is not None:
                 m.players.setdefault(int(seat), {}).update(p)
 
+        me = m.players.get(m.local_seat_id, {})
+        m.my_team = me.get("teamId", m.my_team)
+        m.mulligans = max(m.mulligans, int(me.get("mulliganCount", 0)))
+        if m.turn_info.get("turnNumber") == 1 and m.turn_info.get("activePlayer"):
+            m.started = m.turn_info["activePlayer"]
+        if info.get("results"):
+            m.update_results(info["results"])
         for t in gsm.get("timers", []):
             tid = t.get("timerId")
             if tid is not None:
@@ -711,15 +940,25 @@ class MatchStateStore:
                 and replaced.get("type") == "GameObjectType_Card"
                 and not replaced.get("isCopy")
             ):
-                if opp_seat is not None and replaced.get("ownerSeatId") == opp_seat:
+                if (
+                    opp_seat is not None
+                    and replaced.get("ownerSeatId") == opp_seat
+                    and replaced.get("visibility", "Visibility_Public") == "Visibility_Public"
+                    and m.zones.get(replaced.get("zoneId"), {}).get("type")
+                    not in ("ZoneType_Limbo", "ZoneType_Sideboard", "ZoneType_Library")
+                ):
                     m.opponent_seen_instances[iid] = int(grp_id)
                 elif m.local_seat_id is not None and replaced.get("ownerSeatId") == m.local_seat_id:
                     m.local_seen_instances[iid] = int(grp_id)
+
+        if m.best_of_three:
+            m.peak_revealed |= m.get_opponent_revealed_cards()
 
         # 如果状态推进后决策权已转移给对手，清空过期的待决策缓存
         dec_player = m.turn_info.get("decisionPlayer")
         if (
             m.pending_decision is not None
+            and m.pending_decision.msg_type != SIDEBOARD_REQ
             and m.local_seat_id is not None
             and dec_player is not None
             and int(dec_player) != m.local_seat_id

@@ -29,6 +29,12 @@ async def main() -> None:
             assert client.server_info.version == __version__
             tools = {tool.name for tool in (await client.list_tools()).tools}
             prompts = {item.name for item in (await client.list_prompts()).prompts}
+            assert {
+                "get_sideboard_brief",
+                "validate_sideboard_plan",
+                "get_match_review",
+                "set_matchup_hypothesis",
+            } <= tools
             assert {"get_coach_status", "push_and_wait", "load_replay_log"} <= tools
             assert {"start_live_coach", "start_draft_coach", "review_match_replay"} <= prompts
             draft = await client.get_prompt(

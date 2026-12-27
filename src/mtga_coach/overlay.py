@@ -35,6 +35,7 @@ BADGE_STYLES: dict[str, tuple[str, str]] = {
     "WARNING": ("⚠️ 避坑预警", "#EF4444"),
     "THINKING": ("AI 思考中", "#3B82F6"),
     "WIN": ("🏆 对局结束", "#EAB308"),
+    "SIDEBOARD": ("局间换备", "#0D9488"),
     "MULLIGAN": ("开局/调度", "#06B6D4"),
     "CHAT": ("💬 旁聊回复", "#8B5CF6"),
     "INFO": ("系统状态", "#64748B"),

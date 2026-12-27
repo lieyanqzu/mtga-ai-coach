@@ -98,6 +98,39 @@ class TestPlaybookAndAutoInsights(unittest.TestCase):
         self.assertIn("已保存", srv.save_deck_playbook("测试", "替换", overwrite=True))
         self.assertNotIn("连招", srv.get_my_deck_brief())
 
+    def test_same_deck_reloads_only_strategy_on_game_or_match_change(self):
+        """牌表未变时读取最新笔记，每小局只展示一次且不重建完整牌文。"""
+        rt = srv.CoachRuntime(MtgaPaths(None, None, None, None, None, ()), draft_persist_path=None)
+        self.addCleanup(rt.card_db.close)
+        rt.card_db.get_card = self.cards.get
+        rt.playbook_store = rt.formatter.playbook_store = self.store
+        m = rt.store.current_match = MatchState(
+            match_index=1, initial_deck=self.deck, best_of_three=True
+        )
+        self.store.save_playbook("测试", self.deck, self.db, "旧策略")
+        first = rt.build_snapshot_with_oracles()
+        self.assertIn("旧策略", first)
+        self.assertIn("Deck Brief", first)
+        self.store.save_playbook(
+            "测试", self.deck, self.db, "新策略", "调度", "组合", overwrite=True
+        )
+        with patch.object(
+            rt.formatter, "format_deck_brief", side_effect=AssertionError("重复生成整份简报")
+        ):
+            m.game_number = 2
+            second = rt.build_snapshot_with_oracles()
+            self.assertIn("新策略", second)
+            self.assertIn("组合", second)
+            self.assertIn("调度", second)
+            self.assertNotIn("旧策略", second)
+            self.assertNotIn("Deck Brief", second)
+            self.assertNotIn("新策略", rt.build_snapshot_with_oracles())
+            rt.store.current_match = MatchState(match_index=2, initial_deck=self.deck)
+            self.assertIn("新策略", rt.build_snapshot_with_oracles())
+            self.store.path.write_text("[]", encoding="utf8")
+            rt.store.current_match = MatchState(match_index=3, initial_deck=self.deck)
+            self.assertNotIn("新策略", rt.build_snapshot_with_oracles())
+
     def test_invalid_rulings(self):
         for data in [
             "{",

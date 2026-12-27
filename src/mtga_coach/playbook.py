@@ -7,12 +7,59 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import ConfigDict, Field, TypeAdapter
+from pydantic.dataclasses import dataclass as validated
 
 from mtga_coach.card_db import CardDatabase
 from mtga_coach.state_store import MatchState
 from mtga_coach.storage import storage_lock, write_json_atomic
 
 DEFAULT_PLAYBOOK_PATH = Path.home() / ".mtga-coach-playbooks.json"
+
+
+Quantity = Annotated[int, Field(strict=True, gt=0)]
+CardName = Annotated[str, Field(min_length=1, pattern=r"\S")]
+
+
+@validated(config=ConfigDict(extra="forbid"))
+class BoardPlan:
+    """按完整牌名记录相对注册牌表的目标换备。"""
+
+    condition: str = ""
+    sideboard_in: dict[CardName, Quantity] = field(default_factory=dict)
+    sideboard_out: dict[CardName, Quantity] = field(default_factory=dict)
+
+
+@validated(config=ConfigDict(extra="forbid"))
+class Adjustment(BoardPlan):
+    """条件成立时相对基础方案的增量调整。"""
+
+    trigger: CardName = field(kw_only=True)
+
+
+@validated(config=ConfigDict(extra="forbid"))
+class Matchup:
+    """区分先后手的对局策略及样本量。"""
+
+    matchup: CardName
+    format: str = ""
+    best_of: Literal[3] = 3
+    on_play: BoardPlan | None = None
+    on_draw: BoardPlan | None = None
+    adjustments: list[Adjustment] = field(default_factory=list)
+    games_played: Annotated[int, Field(ge=0, strict=True)] = 0
+    games_won: Annotated[int, Field(ge=0, strict=True)] = 0
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        """拒绝超过样本量的胜场。"""
+        if self.games_won > self.games_played:
+            raise ValueError("胜场不能超过小局总数")
+
+
+MATCHUPS = TypeAdapter(list[Matchup])
 
 
 @dataclass(frozen=True)
@@ -31,6 +78,7 @@ class DeckPlaybook:
     format_key: str = ""
     commanders: tuple[str, ...] = ()
     revision: int = 0
+    matchups: list[Matchup] = field(default_factory=list)
 
 
 def analyze_deck_auto_insights(match: MatchState, card_db: CardDatabase) -> list[str]:
@@ -117,6 +165,8 @@ class PlaybookStore:
                 for item in raw
             ):
                 raise ValueError("笔记结构错误")
+            for item in raw:
+                item["matchups"] = MATCHUPS.validate_python(item.get("matchups", []))
         except FileNotFoundError:
             return
         except (OSError, ValueError, RecursionError) as exc:
@@ -137,6 +187,7 @@ class PlaybookStore:
                     land_counts=item.get("land_counts", {}),
                     format_key=str(item.get("format_key", "")),
                     commanders=tuple(item.get("commanders", [])),
+                    matchups=item["matchups"],
                     revision=item.get("revision", 0),
                 )
             )
@@ -195,6 +246,7 @@ class PlaybookStore:
         mulligan_guide: str = "",
         key_combos: str = "",
         *,
+        matchups: list[Matchup] | None = None,
         overwrite: bool = False,
         event_id: str = "",
         commanders: list[int] | None = None,
@@ -237,6 +289,9 @@ class PlaybookStore:
                 land_counts=dict(lands),
                 format_key=_format_key(event_id),
                 commanders=_commanders(commanders, card_db),
+                matchups=matchups
+                if matchups is not None
+                else (current.matchups if current else []),
                 revision=current.revision + 1 if current else 1,
             )
             if index is None:
