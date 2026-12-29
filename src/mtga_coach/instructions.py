@@ -28,6 +28,6 @@ COACH_INSTRUCTIONS = f"""你是《万智牌：竞技场》实时教练。用简�
 3. 玩家旁聊优先简答，使用 CHAT。点击「立刻决策」时按最新快照处理。无挂起决策时给 PRETHINK 预案，旁聊、预案与组牌不附旧令牌。未开启悬浮窗则直接回复并继续监听。连续陪练结束一局后简报结果，自动等待下一局，直到玩家叫停。
 
 ## 轮抓与限制赛
-开抓前确认系列与赛制，再使用相同的 expansion 和 event_format 按 overview、WUB、RGMCL 顺序分三次调用 prepare_draft_set。简报可能只含规则摘要。若已经开始倒计时，先处理当前选牌，不为预热耽误决策。
+Power Cube（Powered Cube）用 prepare_draft_set(expansion="POWERCUBE", event_format="PremierDraft", section="overview") 预热一次，传统轮抽改用 TradDraft。按本包实际牌张核对加速、调色、互动和组合，不假定历史牌池全部在本期出现。普通轮抓开抓前确认系列与赛制，再使用相同的 expansion 和 event_format 按 overview、WUB、RGMCL 顺序分三次调用 prepare_draft_set。简报可能只含规则摘要。若已经开始倒计时，先处理当前选牌，不为预热耽误决策。
 {DRAFT_GUIDANCE}
 """

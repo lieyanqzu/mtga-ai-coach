@@ -16,6 +16,8 @@ from typing import Any
 from mtga_coach.card_db import CardDatabase, CardInfo
 from mtga_coach.seventeen_lands import (
     CACHE_DIR,
+    CUBE_GUIDE,
+    POWER_CUBE,
     CardRating,
     SetLimitedData,
     SeventeenLandsClient,
@@ -111,6 +113,8 @@ class DraftStateStore:
     ) -> None:
         self.card_db = card_db
         self.persist_path = persist_path
+        self._next_event_name = ""
+        self._power_cube_hint = ""
         self._revision = 0
         self.persist_warning = ""
         self._session_allocator = session_allocator
@@ -148,6 +152,8 @@ class DraftStateStore:
     def reset_for_log_rebuild(self) -> None:
         """全量日志重建/回放专用重置：清空退役集合与内存状态，重新从日志完整还原。"""
         self.retired_draft_ids.clear()
+        self._power_cube_hint = ""
+        self._next_event_name = ""
         self.state = DraftState(draft_session_id=self._alloc_session_id())
         self.total_draft_events = 0
         self._early_receipts.clear()
@@ -178,6 +184,8 @@ class DraftStateStore:
         elif self.state.draft_id:
             self.retired_draft_ids.add(self.state.draft_id)
         sid = self._alloc_session_id() if increment_session else self.state.draft_session_id
+        self._power_cube_hint = ""
+        self._next_event_name = ""
         self.state = DraftState(draft_session_id=sid)
         self.total_draft_events = 0
         self._early_receipts.clear()
@@ -470,6 +478,23 @@ class DraftStateStore:
         except Exception:
             return False
 
+    @staticmethod
+    def _ambiguous_event(name: str) -> bool:
+        """无系列信息或只有通用 Cube 名称时，允许玩家指定具体环境。"""
+        if "planar" in name.casefold():
+            return False
+        return extract_expansion_from_event(name) in ("", "CUBE")
+
+    def prepare_power_cube(self, fmt: str) -> None:
+        """给无活动信息的当前或下一场真人轮抽提供一次性提示，明确的活动名优先。"""
+        st = self.state
+        if st.active and st.draft_mode == "Human" and self._ambiguous_event(st.event_name):
+            st.expansion = POWER_CUBE
+            st.event_format = fmt
+            self.save_persisted_state()
+        elif not st.active:
+            self._power_cube_hint = fmt
+
     def _infer_expansion_from_cards(self, grp_ids: list[int]) -> str:
         """当日志事件未显式带 EventName 时，通过卡包卡牌在本地 SQLite 的主系列反推系列代码。"""
         counts: Counter[str] = Counter()
@@ -620,6 +645,9 @@ class DraftStateStore:
         if identity == "IGNORE":
             return
         if identity == "NEW_DRAFT":
+            if st.completed:
+                event_name = event_name or self._next_event_name
+                self._next_event_name = ""
             self.start_new_draft()
             st = self.state
         elif identity == "RESUME_DRAFT":
@@ -649,6 +677,11 @@ class DraftStateStore:
                 return
             sig_check = (draft_id or st.draft_id, pack_num, pick_num, tuple(pack_cards))
             if pack_cards and sig_check == self._last_pack_signature and st.active:
+                if event_name and extract_expansion_from_event(event_name) == POWER_CUBE:
+                    st.event_name = event_name
+                    st.expansion = POWER_CUBE
+                    st.event_format = infer_format_from_event(event_name)
+                    self.save_persisted_state()
                 # 同一包的后续通知可能才带累计牌池，只补存档，不重复推送。
                 if self._extend_bot_pool(picked_cards_override):
                     self.save_persisted_state()
@@ -656,7 +689,7 @@ class DraftStateStore:
 
         if draft_id:
             st.draft_id = draft_id
-        if event_name:
+        if event_name and not (st.expansion == POWER_CUBE and self._ambiguous_event(event_name)):
             st.event_name = event_name
             exp = extract_expansion_from_event(event_name)
             if exp:
@@ -664,6 +697,11 @@ class DraftStateStore:
             st.event_format = infer_format_from_event(event_name)
         elif draft_mode == "Bot" and not st.event_name:
             st.event_format = "QuickDraft"
+        if self._power_cube_hint and pack_cards:
+            if draft_mode == "Human" and self._ambiguous_event(st.event_name):
+                st.expansion = POWER_CUBE
+                st.event_format = self._power_cube_hint
+            self._power_cube_hint = ""
         if not st.expansion and pack_cards:
             st.expansion = self._infer_expansion_from_cards(pack_cards)
 
@@ -722,7 +760,14 @@ class DraftStateStore:
                 except (ValueError, TypeError, OverflowError):
                     continue
                 draft_id = str(obj.get("draftId") or obj.get("DraftId") or "")
-                event_name = str(obj.get("EventName") or obj.get("InternalEventName") or "")
+                event_name = str(
+                    obj.get("EventName")
+                    or obj.get("InternalEventName")
+                    or obj.get("eventName")
+                    or payload.get("InternalEventName")
+                    or payload.get("EventName")
+                    or ""
+                )
                 self._update_pack(
                     pack_num=pack_num,
                     pick_num=pick_num,
@@ -811,7 +856,14 @@ class DraftStateStore:
                 self.total_draft_events += 1
                 matched = True
                 status = str(obj.get("DraftStatus") or "")
-                event_name = str(obj.get("EventName") or obj.get("InternalEventName") or "")
+                event_name = str(
+                    obj.get("EventName")
+                    or obj.get("InternalEventName")
+                    or obj.get("eventName")
+                    or payload.get("InternalEventName")
+                    or payload.get("EventName")
+                    or ""
+                )
                 # 严格仅使用官方真实 DraftId，绝不拿 EventName 或 "bot-draft" 冒充唯一场次 ID！
                 raw_draft_id = str(obj.get("DraftId") or obj.get("draftId") or "")
                 pack_cards = _parse_int_id_list(obj.get("DraftPack"))
@@ -867,8 +919,18 @@ class DraftStateStore:
                 continue
 
             # 4. 捕获进场事件名（如 EventJoin / Course 中的 PremierDraft_TRK_...；不覆盖正在进行中的另一场轮抓事件名）
-            ev_name = obj.get("InternalEventName") or obj.get("EventName")
+            ev_name = obj.get("InternalEventName") or obj.get("EventName") or obj.get("eventName")
             if isinstance(ev_name, str) and extract_expansion_from_event(ev_name):
+                if self.state.completed:
+                    # 下一场活动通知不能改写上一场组牌视图。
+                    self._next_event_name = ev_name
+                    continue
+                if (
+                    self.state.active
+                    and self.state.expansion == POWER_CUBE
+                    and self._ambiguous_event(ev_name)
+                ):
+                    continue
                 if not self.state.active or not self.state.event_name:
                     self.state.event_name = ev_name
                     self.state.expansion = extract_expansion_from_event(ev_name)
@@ -943,7 +1005,7 @@ class DraftFormatter:
                     creatures += 1
                 else:
                     noncreatures += 1
-                cmc = min(6, max(1, estimate_mana_value(card.mana_cost)))
+                cmc = min(6, estimate_mana_value(card.mana_cost))
                 curve[cmc] += 1
                 for ch in col_key:
                     if ch in "WUBRG":
@@ -955,7 +1017,8 @@ class DraftFormatter:
         top_colors = {c for c, cnt in color_counts.items() if cnt >= 2}
         color_summary = ", ".join(f"{c}:{n}" for c, n in color_counts.most_common()) or "无色"
         curve_summary = " ".join(
-            f"{k}{'+' if k == 6 else ''}费:{curve.get(k, 0)}" for k in range(1, 7)
+            f"{k}{'+' if k == 6 else ''}费:{curve.get(k, 0)}"
+            for k in range(0 if curve[0] else 1, 7)
         )
 
         lines = [
@@ -1140,7 +1203,9 @@ class DraftFormatter:
         # 8 人桌轮回失踪牌追踪（Pick 9~15 自动触发！）
         lines.extend(self._compute_wheel_report(state, set_data))
 
-        if not primer_loaded and state.expansion and not is_fast_late_pick:
+        if state.expansion == POWER_CUBE:
+            lines.append("- " + CUBE_GUIDE)
+        elif not primer_loaded and state.expansion and not is_fast_late_pick:
             lines.append(
                 f"> 💡 尚未加载 `{state.expansion}` 完整分片，优先处理本包。空闲时核对已读分片并按需调用 `prepare_draft_set('{state.expansion}', event_format='{state.event_format}')`。"
             )
@@ -1220,7 +1285,7 @@ class DraftFormatter:
                 not card_already_known
                 and card
                 and card.oracle_text_en
-                and (not is_fast_late_pick or idx <= 4)
+                and (state.expansion == POWER_CUBE or not is_fast_late_pick or idx <= 4)
             ):
                 short_txt = " | ".join(a.replace("\n", " ") for a in card.abilities_en if a)
                 lines.append(f"      规则: {short_txt}")
@@ -1273,6 +1338,11 @@ class DraftFormatter:
         if set_data and set_data.event_format != state.event_format:
             lines.append(
                 f"- 统计来自 {set_data.event_format}，与本场 {state.event_format} 不同，仅作参考。"
+            )
+        if state.expansion == POWER_CUBE:
+            lines.append("- " + CUBE_GUIDE)
+            lines.append(
+                "- 按实际可用色源核对 40 张牌。区分持续加速和一次性爆发，后者不能直接替代地牌；列出组合所需组件和缺失时的备选赢法。"
             )
         pair_hint = self._format_color_pair_hint(set_data, top_colors)
         if pair_hint:

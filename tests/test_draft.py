@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from mtga_coach.card_db import CardDatabase
 from mtga_coach.config import discover_mtga_paths
@@ -17,6 +21,7 @@ from mtga_coach.seventeen_lands import (
     estimate_mana_value,
     extract_expansion_from_event,
     format_combat_tricks_table,
+    infer_format_from_event,
 )
 
 
@@ -38,6 +43,105 @@ class TestDraftAndLimited(unittest.TestCase):
         self.assertEqual(extract_expansion_from_event("QuickDraft_FRA_20261001"), "FRA")
         self.assertEqual(resolve_badge_style("DRAFT"), ("🃏 轮抓选牌", "#0EA5E9", "DRAFT"))
         self.assertEqual(resolve_badge_style("P1P3 选牌"), ("P1P3 选牌", "#0EA5E9", "DRAFT"))
+
+    def test_power_cube_identity_and_recovery(self):
+        """跨系列卡包使用活动标识，存档恢复后保留 BO3 赛制。"""
+        for event, fmt in (
+            ("PremierDraft_Cube_Powered_202612", "PremierDraft"),
+            ("TradDraft_PoweredCube_202612", "TradDraft"),
+            ("ArenaDirect_Draft_PowerCube", "ArenaDirect_Draft"),
+        ):
+            self.assertEqual(extract_expansion_from_event(event), "POWERCUBE")
+            self.assertEqual(infer_format_from_event(event), fmt)
+        for name in ("PremierDraft_Cube", "PremierDraft_PlanarCube", "PremierDraft_ABC"):
+            self.assertNotEqual(extract_expansion_from_event(name), "POWERCUBE")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "draft.json"
+            store = DraftStateStore(self.db, path)
+            first = dict(draftId="cube", SelfPack=1, SelfPick=1, PackCards="1,2,3")
+            store.ingest_event(first)
+            store.ingest_event(dict(first, eventName="TradDraft_PoweredCube"))
+            self.assertEqual(store.state.pick_seq, 1)
+            store.ingest_event(dict(Pack=1, Pick=1, GrpId=1))
+            store = DraftStateStore(self.db, path)
+            store.bootstrap_from_log_events([dict(first, SelfPack=3, SelfPick=15, PackCards="3")])
+            self.assertEqual(
+                (store.state.expansion, store.state.event_format), ("POWERCUBE", "TradDraft")
+            )
+            store.ingest_event(dict(Pack=3, Pick=15, GrpId=3))
+            self.assertTrue(store.state.completed)
+            self.assertEqual(store.state.picked_cards, [1, 3])
+            store.ingest_event({"InternalEventName": "PremierDraft_ABC"})
+            self.assertEqual(store.state.expansion, "POWERCUBE")
+            store.ingest_event(dict(first, draftId="normal"))
+            self.assertEqual(store.state.expansion, "ABC")
+
+    def test_cube_dedicated_data_and_cache(self):
+        """统计和色组查询均使用 17Lands 正式名称，缓存仅用安全键。"""
+        with tempfile.TemporaryDirectory() as td:
+            client = SeventeenLandsClient(self.db, Path(td))
+            rows = [dict(mtga_id=10, name="Example", avg_pick=1.2, ever_drawn_game_count=500)]
+            with (
+                patch.object(
+                    client,
+                    "_get_filters",
+                    return_value={"start_dates": {"Cube - Powered": "2026-01-12"}},
+                ),
+                patch.object(
+                    client,
+                    "_http_get_json",
+                    side_effect=[rows, [{"games": 60, "wins": 30, "short_name": "UB"}]],
+                ) as get,
+            ):
+                data = client.get_set_data("Power Cube", "TradDraft")
+                self.assertEqual(len(get.call_args_list), 2)
+                for call in get.call_args_list:
+                    query = parse_qs(urlparse(call.args[0]).query)
+                    self.assertEqual(query["expansion"], ["Cube - Powered"])
+                    self.assertEqual(query["event_type"], ["TradDraft"])
+                    self.assertEqual(query["time_period"], ["LATEST_EVENT"])
+                    self.assertNotIn("start_date", query)
+                    self.assertNotIn("end_date", query)
+                self.assertEqual(data.color_pairs, [("UB", 0.5, 60)])
+                self.assertIn("最近一期", data.describe_source())
+            self.assertIn("Example", build_set_primer(data, self.db, section="overview"))
+            other = SeventeenLandsClient(self.db, Path(td))
+            self.assertEqual(
+                other.get_cached_set_data("Cube - Powered", "TradDraft").card_grp_ids, [10]
+            )
+            self.assertIsNone(other.get_cached_set_data("Cube", "TradDraft"))
+            with self.assertRaises(ValueError):
+                client.get_cached_set_data("../Power Cube")
+
+    def test_cube_only_uses_latest_event_of_requested_format(self):
+        """旧版全期缓存、错标的缓存、其他赛制和过期快照均不可混用。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = {
+                "expansion": "POWERCUBE",
+                "format": "PremierDraft",
+                "time_period": "ALL_TIME",
+                "cards": [{"mtga_id": 42}],
+            }
+            for suffix in ("", "_v2", "_LATEST_EVENT"):
+                (root / f"POWERCUBE_PremierDraft{suffix}.json").write_text(
+                    json.dumps(old), encoding="utf8"
+                )
+            client = SeventeenLandsClient(self.db, root)
+            self.assertIsNone(client.get_cached_set_data("Power Cube"))
+            with patch.object(client, "_http_get_json", side_effect=[[{"mtga_id": 99}], [], []]):
+                data = client.get_set_data("PowerCube")
+            self.assertEqual(data.card_grp_ids, [99])
+            self.assertIsNone(client.get_cached_set_data("PowerCube", "TradDraft"))
+            with patch.object(client, "_http_get_json", return_value=[]) as fetch:
+                self.assertFalse(client.get_set_data("PowerCube", "TradDraft").card_grp_ids)
+                fetch.assert_called_once()
+            with patch("mtga_coach.seventeen_lands.time.time", return_value=time.time() + 301):
+                self.assertTrue(data.stale)
+                self.assertIsNone(client.get_cached_set_data("PowerCube", allow_stale=True))
+            with patch.object(client, "_http_get_json", side_effect=TimeoutError):
+                self.assertFalse(client.get_set_data("PowerCube", force_refresh=True).card_grp_ids)
+                self.assertIsNone(client.get_cached_set_data("PowerCube"))
 
     def test_human_and_bot_draft_state_machine(self) -> None:
         store = DraftStateStore(self.db, persist_path=None)

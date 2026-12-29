@@ -23,10 +23,13 @@ from mtga_coach.log_parser import IncrementalLogTailer, iter_log_events
 from mtga_coach.overlay import OverlayClient, resolve_badge_style
 from mtga_coach.playbook import BoardPlan, Matchup, PlaybookStore, Quantity
 from mtga_coach.seventeen_lands import (
+    CUBE_GUIDE,
+    POWER_CUBE,
     SeventeenLandsClient,
     build_set_primer,
     format_combat_tricks_table,
     get_primer_included_grp_ids,
+    normalize_expansion,
 )
 from mtga_coach.state_store import MatchStateStore
 
@@ -542,7 +545,7 @@ def start_live_coach(style: str = "fast") -> str:
 @mcp.prompt()
 def start_draft_coach(expansion: str = "", event_format: str = "PremierDraft") -> str:
     """启动轮抓与限制赛陪练。传入系列代码和赛制，未指定系列时先核实当前活动。"""
-    exp = expansion.strip().upper()
+    exp = normalize_expansion(expansion)
     fmt = event_format.strip() or "PremierDraft"
     if exp and not re.fullmatch(r"[A-Z0-9]{2,10}", exp):
         return "请核实系列代码，使用 2 至 10 位字母或数字。"
@@ -554,13 +557,14 @@ def start_draft_coach(expansion: str = "", event_format: str = "PremierDraft") -
         setup = f"已指定系列 {exp}。"
     calls = "\n".join(
         f"prepare_draft_set(expansion={repr(exp) if exp else 'expansion'}, event_format={fmt!r}, section={section!r})"
-        for section in ("overview", "WUB", "RGMCL")
+        for section in (("overview",) if exp == POWER_CUBE else ("overview", "WUB", "RGMCL"))
     )
     return (
-        f"启动轮抓陪练。{setup}核实赛制，开抓前按顺序分片预热。已在倒计时则先处理当前卡包。\n{calls}\n"
+        f"启动轮抓陪练。{setup}核实赛制，开抓前按下方调用预热。已在倒计时则先处理当前卡包。\n{calls}\n"
         "玩家需要时用 toggle_overlay(enabled=True)。用 wait_for_my_decision(timeout_sec=25) 等待，"
         "悬浮窗已开启时用 push_and_wait(..., badge='DRAFT', decision_token=完整DraftToken, timeout_sec=25) 推送并继续等待。\n"
-        f"{DRAFT_GUIDANCE}\n抓完先组牌，再按实时对局流程陪练。"
+        + (CUBE_GUIDE + "\n" if exp == POWER_CUBE else "")
+        + f"{DRAFT_GUIDANCE}\n抓完先组牌，再按实时对局流程陪练。"
     )
 
 
@@ -731,7 +735,8 @@ def prepare_draft_set(
 ) -> str:
     """按指定系列和赛制获取可用的 17Lands 统计与单卡摘要（Set Primer）。
 
-    为避免客户端截断超长输出，推荐依次分三片调用：
+    Power Cube 用 expansion="POWERCUBE"，只需 overview。给活动名缺失的当前或下一场真人轮抽指定此牌池。
+    普通系列为避免客户端截断超长输出，推荐依次分三片调用：
     - section="overview": 可用色组胜率、多色非普通牌、系列新机制官方词典、铁牌标杆、对手战斗诡计速查表；
     - section="WUB": 白 / 蓝 / 黑全部单卡完整清单（按曲线排列，含 GIH/ALSA 与精简规则）；
     - section="RGMCL": 红 / 绿 / 多色 / 无色 / 地牌全部单卡完整清单；
@@ -745,7 +750,7 @@ def prepare_draft_set(
         force_refresh: 是否忽略 12 小时本地磁盘缓存强制重新拉取 17Lands。
     """
     rt = get_runtime()
-    exp = expansion.strip().upper()
+    exp = normalize_expansion(expansion)
     if not exp:
         return "请提供当前活动的系列代码。"
     if section.strip().upper() not in {"OVERVIEW", "WUB", "RGMCL", "ALL"} or mode not in {
@@ -755,6 +760,16 @@ def prepare_draft_set(
         return "请使用 overview、WUB、RGMCL 或 all 分片，以及 full 或 compact 模式。"
     if mode == "compact" and section.strip().upper() in {"WUB", "RGMCL"}:
         return "单卡分片需要 mode='full'，精简概览请使用 section='overview'。"
+    event_format = event_format.strip() or "PremierDraft"
+    if exp == POWER_CUBE:
+        if event_format not in ("PremierDraft", "TradDraft", "ArenaDirect_Draft"):
+            return "Power Cube 支持 PremierDraft、TradDraft 或 ArenaDirect_Draft。"
+        # 每次开抓预热都重新确认最近一期，不能沿用上一场的轮换牌池。
+        if section.strip().upper() in ("OVERVIEW", "ALL"):
+            force_refresh = True
+        if not rt.replay_mode:
+            rt.sync_live()
+            rt.draft_store.prepare_power_cube(event_format)
     try:
         set_data = rt.seventeen_lands.get_set_data(
             exp, event_format=event_format, force_refresh=force_refresh
@@ -762,6 +777,8 @@ def prepare_draft_set(
     except ValueError as exc:
         return f"无法加载系列数据，{exc}"
     if not set_data.card_grp_ids:
+        if exp == POWER_CUBE:
+            return CUBE_GUIDE + "\n未取得专用统计，仍可按实际卡包和本地卡牌库继续选牌。"
         return (
             f"未能在 17Lands 或本地 MTGA 卡牌库中找到系列 `{exp}` 的卡牌，请检查系列代码是否正确。"
         )
@@ -782,7 +799,11 @@ def prepare_draft_set(
         sections.add("OVERVIEW")
     else:
         sections.add(sec)
-    if "ALL" in sections or {"OVERVIEW", "WUB", "RGMCL"} <= sections:
+    if (
+        (exp == POWER_CUBE and "OVERVIEW" in sections)
+        or "ALL" in sections
+        or {"OVERVIEW", "WUB", "RGMCL"} <= sections
+    ):
         rt.loaded_primer_expansions.add(key)
     if rt.overlay.is_running():
         rt.overlay.set_status(
@@ -868,7 +889,7 @@ def get_set_combat_tricks(
     """
     rt = get_runtime()
     rt.sync_live()
-    exp = expansion.strip().upper()
+    exp = normalize_expansion(expansion)
     match = rt.store.current_match
     draft = rt.draft_store.state
     # 对局期间绝不让历史轮抓存档覆盖当前系列。跨系列显式查询也不沿用旧赛制。

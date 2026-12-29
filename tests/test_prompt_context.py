@@ -147,6 +147,51 @@ class TestPromptContext(unittest.TestCase):
         m.commanders = [5]
         self.assertNotEqual(self.rt._current_deck_fingerprint(), before)
 
+    def test_power_cube_preparation_and_picks(self):
+        """预热只读概览，混合牌池逐抓展示牌文，零费加速与一费区分。"""
+        from dataclasses import replace
+
+        self.cards[1] = replace(self.cards[1], mana_cost="{0}")
+        self.stats.expansion = "POWERCUBE"
+        self.assertEqual(srv.start_draft_coach("Powered Cube").count("prepare_draft_set("), 1)
+        self.assertIn("Power Cube", srv.prepare_draft_set("PowerCube"))
+        self.assertTrue(self.client.get_set_data.call_args.kwargs["force_refresh"])
+        self.assertFalse(self.rt.loaded_draft_oracle_grps)
+        store = self.rt.draft_store
+        pack = dict(draftId="cube", SelfPack=1, SelfPick=1, PackCards=[1, 2, 3, 4, 5])
+        store.ingest_event(pack)
+        self.assertEqual(store.state.expansion, "POWERCUBE")
+        view = srv.get_draft_state()
+        self.assertIn("DraftToken:", view)
+        self.assertIn("Exile all graveyards.", view)
+        self.assertNotIn("尚未加载", view)
+        store.ingest_event(dict(Pack=1, Pick=1, GrpId=1))
+        store.ingest_event(dict(pack, SelfPick=2, PackCards=[2, 3]))
+        self.assertIn("0费:1", srv.get_draft_state())
+        self.assertIn("一次性爆发", srv.get_draft_deck_build_view())
+        store.ingest_event(dict(pack, draftId="other", EventName="PremierDraft_ABC"))
+        self.assertEqual(store.state.expansion, "ABC")
+        self.assertEqual(
+            self.rt.formatter.infer_limited_expansion(MatchState(event_id="TradDraft_PowerCube")),
+            ("POWERCUBE", "TradDraft"),
+        )
+
+    def test_power_cube_offline(self):
+        """统计不可用时仍可按本地牌文选牌，不覆盖其他明确系列。"""
+        self.stats.card_grp_ids = []
+        self.client.get_cached_set_data.return_value = None
+        self.assertIn("本地卡牌库", srv.prepare_draft_set("Cube - Powered"))
+        store = self.rt.draft_store
+        store.ingest_event(
+            dict(
+                draftId="cube", SelfPack=1, SelfPick=1, PackCards=[1], EventName="PremierDraft_Cube"
+            )
+        )
+        with patch.object(self.rt.draft_formatter, "_trigger_bg_17lands_fetch"):
+            self.assertIn("Then discard a card.", srv.get_draft_state())
+        self.assertEqual(store.state.expansion, "POWERCUBE")
+        self.assertIn("支持", srv.prepare_draft_set("PowerCube", "QuickDraft"))
+
     def test_current_match_overrides_old_draft(self):
         self.rt.draft_store.state = DraftState(expansion="OLD", completed=True)
         self.rt.store.current_match = MatchState(

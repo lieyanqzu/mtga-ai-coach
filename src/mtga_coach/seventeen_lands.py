@@ -58,10 +58,45 @@ def estimate_mana_value(mana_cost: str) -> int:
     return total
 
 
+POWER_CUBE = "POWERCUBE"
+POWER_CUBE_API = "Cube - Powered"
+CUBE_PERIOD = "LATEST_EVENT"
+CUBE_TTL_SECONDS = 300
+
+
+def _cache_ttl(expansion: str) -> int:
+    """轮换牌池只短时复用最近一期查询，常规系列维持原缓存时长。"""
+    return CUBE_TTL_SECONDS if expansion == POWER_CUBE else CACHE_TTL_SECONDS
+
+
+def _cache_filename(expansion: str, fmt: str) -> str:
+    """将最近一期与旧版全历史统计分开存储。"""
+    suffix = CUBE_PERIOD if expansion == POWER_CUBE else "v2"
+    return f"{expansion}_{fmt}_{suffix}.json"
+
+
+CUBE_GUIDE = (
+    "Power Cube 为跨系列牌池，优先评估爆发加速、低费互动、抓牌和调色。"
+    "组合技要核对启动件、收益件和替代路线，不能假定关键牌会再出现。"
+    "仅参考本赛制最近一期统计，当前可选牌与已抓牌以日志为准，勿按常规系列稀有度判断信号。"
+)
+_CUBE_NAME = r"(?:power(?:ed)?[ _-]*cube|cube[ _-]*power(?:ed)?)"
+
+
+def normalize_expansion(value: str) -> str:
+    """仅将明确的 Power Cube 别名映射到安全的本地缓存键。"""
+    value = value.strip()
+    if re.fullmatch(_CUBE_NAME, value, re.I):
+        return POWER_CUBE
+    return value.upper()
+
+
 def extract_expansion_from_event(event_name: str | None) -> str:
     """从 MTGA 事件名（如 PremierDraft_TRK_20261110 / QuickDraft_FRA_20261001）提取系列代码。"""
     if not event_name:
         return ""
+    if re.search(_CUBE_NAME, event_name, re.I):
+        return POWER_CUBE
     m = re.search(
         r"(?:PremierDraft|TradDraft|QuickDraft|PickTwoDraft|Sealed|TradSealed|BotDraft|CompDraft)_([A-Za-z0-9]{2,6})(?:_|$)",
         event_name,
@@ -77,6 +112,12 @@ def infer_format_from_event(event_name: str | None) -> str:
     if not event_name:
         return "PremierDraft"
     low = event_name.lower()
+    if extract_expansion_from_event(event_name) == POWER_CUBE:
+        if "arenadirect" in low:
+            return "ArenaDirect_Draft"
+        if "trad" in low or "bo3" in low:
+            return "TradDraft"
+        return "PremierDraft"
     if "quickdraft" in low or "botdraft" in low:
         return "QuickDraft"
     if "traddraft" in low:
@@ -129,13 +170,17 @@ class SetLimitedData:
     @property
     def stale(self) -> bool:
         """根据实际抓取时间判断缓存是否已超过有效期。"""
-        return self.fetched_at is not None and time.time() - self.fetched_at >= CACHE_TTL_SECONDS
+        return self.fetched_at is not None and time.time() - self.fetched_at >= _cache_ttl(
+            self.expansion
+        )
 
     def describe_source(self, requested_format: str = "") -> str:
         """说明数据来源、更新时刻和实际统计赛制。"""
         if self.source == "sqlite_fallback":
             return "仅本地卡库，无 17Lands 统计"
         source = "17Lands 缓存" if self.source == "cache" else "17Lands"
+        if self.expansion == POWER_CUBE:
+            source += " · 最近一期（LATEST_EVENT）"
         stamp = (
             datetime.fromtimestamp(self.fetched_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             if self.fetched_at is not None
@@ -164,6 +209,7 @@ class SeventeenLandsClient:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._mem_cache: dict[tuple[str, str], tuple[float, SetLimitedData]] = {}
+        self._cube_refresh_after: dict[str, float] = {}
         self._filters_cache: tuple[float, dict[str, Any]] | None = None
 
     def _http_get_json(self, url: str, timeout: float = 12.0) -> Any:
@@ -261,7 +307,7 @@ class SeventeenLandsClient:
                 seen_ids.add(gid_int)
                 card_grp_ids.append(gid_int)
 
-        if not card_grp_ids:
+        if not card_grp_ids and exp != POWER_CUBE:
             card_grp_ids = self._load_sqlite_set_grp_ids(exp)
 
         color_pairs: list[tuple[str, float, int]] = []
@@ -322,7 +368,7 @@ class SeventeenLandsClient:
     @staticmethod
     def _cache_key(expansion: str, event_format: str) -> tuple[str, str]:
         """校验用于缓存文件名的系列和赛制，非法输入抛出 ValueError。"""
-        exp = expansion.strip().upper()
+        exp = normalize_expansion(expansion)
         fmt = event_format.strip() or "PremierDraft"
         if not re.fullmatch(r"[A-Z0-9]{2,10}", exp) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,64}", fmt
@@ -341,24 +387,34 @@ class SeventeenLandsClient:
         """100% 纯离线、零联网读取系列数据（专供实时对局诡计雷达，即使缓存超 12h 也绝不发起同步 HTTP）。"""
         exp, fmt = self._cache_key(expansion, event_format)
         # 主动预热必须先查询指定赛制。实时查询可在没有专属数据时借用人抓评分。
+        cube = exp == POWER_CUBE
+        if cube:
+            # 跨赛制最近一场可能对应不同牌池，不回退到其他赛制或过期快照。
+            allow_stale = False
         formats = [fmt]
         if allow_stale and fmt != "PremierDraft":
             formats.append("PremierDraft")
         for try_fmt in formats:
             hit = self._mem_cache.get((exp, try_fmt))
-            if hit is not None and time.time() - hit[0] < CACHE_TTL_SECONDS:
+            if hit is not None and time.time() - hit[0] < _cache_ttl(exp):
                 return hit[1]
-            for fname in (f"{exp}_{try_fmt}_v2.json", f"{exp}_{try_fmt}.json"):
+            names = [_cache_filename(exp, try_fmt)]
+            if not cube:
+                names.append(f"{exp}_{try_fmt}.json")
+            for fname in names:
                 cfile = self.cache_dir / fname
                 try:
                     modified = cfile.stat().st_mtime
+                    if cube and modified < self._cube_refresh_after.get(try_fmt, 0):
+                        continue
                     if hit is not None and modified <= hit[0]:
                         continue
-                    if not allow_stale and time.time() - modified >= CACHE_TTL_SECONDS:
+                    if not allow_stale and time.time() - modified >= _cache_ttl(exp):
                         continue
                     cached = json.loads(cfile.read_text(encoding="utf-8"))
                     if (
-                        cached.get("format", try_fmt) != try_fmt
+                        (cube and cached.get("time_period") != CUBE_PERIOD)
+                        or cached.get("format", try_fmt) != try_fmt
                         or cached.get("expansion", exp) != exp
                     ):
                         continue
@@ -386,6 +442,10 @@ class SeventeenLandsClient:
         """加载指定系列的 17Lands 卡牌评分与色组胜率（支持内存 + 磁盘二级缓存与离线兜底）。"""
         exp, fmt = self._cache_key(expansion, event_format)
 
+        if exp == POWER_CUBE and force_refresh:
+            # 新一期尚无统计或刷新失败时，不让后续选牌重新读到预热前的牌池。
+            self._cube_refresh_after[fmt] = time.time()
+            self._mem_cache.pop((exp, fmt), None)
         if not force_refresh:
             fresh_cached = self.get_cached_set_data(exp, fmt, allow_stale=False)
             if fresh_cached is not None:
@@ -395,14 +455,17 @@ class SeventeenLandsClient:
         raw_colors: list[dict[str, Any]] | None = None
         source = "sqlite_fallback"
 
-        formats_to_try = [fmt] if fmt == "PremierDraft" else [fmt, "PremierDraft"]
+        cube = exp == POWER_CUBE
+        period = CUBE_PERIOD if cube else "ALL_TIME"
+        remote_exp = POWER_CUBE_API if cube else exp
+        formats_to_try = [fmt] if cube or fmt == "PremierDraft" else [fmt, "PremierDraft"]
         for try_fmt in formats_to_try:
             try:
                 url_cards = (
                     f"https://www.17lands.com/api/card_data"
-                    f"?expansion={urllib.parse.quote(exp)}"
+                    f"?expansion={urllib.parse.quote(remote_exp)}"
                     f"&event_type={urllib.parse.quote(try_fmt)}"
-                    f"&time_period=ALL_TIME"
+                    f"&time_period={period}"
                 )
                 resp_obj = self._http_get_json(url_cards, timeout=14.0)
                 rows = resp_obj.get("data") if isinstance(resp_obj, dict) else resp_obj
@@ -415,14 +478,17 @@ class SeventeenLandsClient:
                 continue
 
         if raw_cards:
-            flt = self._get_filters()
-            start_dt = (flt.get("start_dates") or {}).get(exp, "2025-01-01")[:10]
-            end_dt = date.today().isoformat()
+            if cube:
+                color_window = f"time_period={period}"
+            else:
+                flt = self._get_filters()
+                start_dt = (flt.get("start_dates") or {}).get(remote_exp, "2025-01-01")[:10]
+                color_window = f"start_date={start_dt}&end_date={date.today().isoformat()}"
             url_colors = (
                 f"https://www.17lands.com/color_ratings/data"
-                f"?expansion={urllib.parse.quote(exp)}"
+                f"?expansion={urllib.parse.quote(remote_exp)}"
                 f"&event_type={urllib.parse.quote(fmt)}"
-                f"&start_date={start_dt}&end_date={end_dt}&combine_splash=false"
+                f"&{color_window}&combine_splash=false"
             )
             for _attempt in range(2):
                 try:
@@ -435,17 +501,18 @@ class SeventeenLandsClient:
 
             try:
                 write_json_atomic(
-                    self.cache_dir / f"{exp}_{fmt}_v2.json",
+                    self.cache_dir / _cache_filename(exp, fmt),
                     {
                         "expansion": exp,
                         "format": fmt,
+                        "time_period": period,
                         "cards": raw_cards,
                         "colors": raw_colors or [],
                     },
                 )
             except OSError:
                 pass
-        else:
+        elif not cube:
             # 联网失败时优雅回退旧磁盘缓存，避免空手而归
             stale = self.get_cached_set_data(exp, fmt, allow_stale=True)
             if stale is not None:
@@ -832,6 +899,28 @@ def get_primer_included_grp_ids(
     return included
 
 
+def _cube_overview(data: SetLimitedData, db: CardDatabase) -> list[str]:
+    """仅预热统计样本，混合牌池的单卡原文在实际抓位展示。"""
+    lines = [
+        "按当前赛制最近一期数据列出常被早抓的牌，顺序不是推荐排名。无需预读全牌池，按实际卡包查询规则。"
+    ]
+    ratings = sorted(
+        (r for r in data.ratings_by_id.values() if r.ata is not None and r.games >= 300),
+        key=lambda r: r.ata,
+    )
+    names = set()
+    for rating in ratings:
+        if rating.name in names:
+            continue
+        names.add(rating.name)
+        card = db.get_card(rating.mtga_id)
+        label = card.display_name if card else rating.name
+        lines.append(f"- {label} · 平均抓位 {rating.ata:.1f} · 上手样本 {rating.games}")
+        if len(names) >= 15:
+            break
+    return lines
+
+
 def build_set_primer(
     set_data: SetLimitedData,
     card_db: CardDatabase,
@@ -859,6 +948,15 @@ def build_set_primer(
         f"# 📘 {exp} 限制赛战术全书 [{sec}] | 赛制: {set_data.event_format} | 卡池: {len(set_data.card_grp_ids)} 张 | 数据源: {set_data.describe_source()}",
     ]
 
+    if exp == POWER_CUBE:
+        lines[0] = (
+            f"# Power Cube 轮抽 [{sec}] · {set_data.event_format} · 最近一期统计 {len(set_data.card_grp_ids)} 种印次 · {set_data.describe_source()}"
+        )
+        lines.append(CUBE_GUIDE)
+        if sec == "OVERVIEW":
+            lines.extend(_cube_overview(set_data, card_db))
+            return "\n".join(lines)
+
     # 按颜色分桶，收集信号银卡、系列新机制关键字和全部单卡
     grouped: dict[str, list[tuple[int, int, float, CardInfo, CardRating | None]]] = defaultdict(
         list
@@ -883,7 +981,7 @@ def build_set_primer(
             col_tag = rating.color if (rating and rating.color) else "M"
             signpost_uncommons.append((col_tag, card, rating))
 
-    if sec in ("ALL", "OVERVIEW"):
+    if sec in ("ALL", "OVERVIEW") and exp != POWER_CUBE:
         lines.append(
             "_提示: 为避免超长输出被客户端截断，建议依次加载 `section='overview'`、`section='WUB'`、`section='RGMCL'` 三片，仅供速查，遇到省略号请按需核实原文。_"
         )

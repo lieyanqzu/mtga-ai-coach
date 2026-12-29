@@ -24,6 +24,8 @@ _INTERESTING_MARKERS = (
     "PlayerDraftMakePick",
     "GrpId",  # 不带事件名前缀的选牌回执，也包括 GrpIds
     "InternalEventName",
+    '"EventName"',
+    '"eventName"',
     "LogBusinessEvents",
 )
 
